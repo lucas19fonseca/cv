@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import Sprite from "./personagem/Sprite";
-import { ANIMS, VARIACOES, precarregarSprites } from "./personagem/anims";
+import { ANIMS, VARIACOES, duracaoMs, precarregarSprites } from "./personagem/anims";
+import { suave } from "./personagem/gestos";
 
 // Backend do chat: serverless function em api/chat.js.
 //
@@ -119,8 +120,9 @@ export default function ChatBot({ contexto = "home" }) {
   const charAnimRef = useRef("idle");
   const baseRef = useRef("idle"); // loop de fundo (idle enquanto parado, typing enquanto responde)
   const fila = useRef([]); // reações one-shot em espera
-  const [passeioX, setPasseioX] = useState(0); // deslocamento horizontal do passeio
-  const passeioRef = useRef({ ativo: false, cancelar: false });
+  const palcoRef = useRef(null); // elemento que anda pela tela no passeio
+  const passeioRef = useRef({ ativo: false, cancelar: false, x: 0 });
+  const ritmoRef = useRef(0); // 0..1: velocidade das pernas durante o passeio
   const enviandoRef = useRef(false);
 
   // ---- narração (El Bigode comentando a navegação) ----
@@ -155,7 +157,8 @@ export default function ChatBot({ contexto = "home" }) {
     for (const n of nomes) {
       if (!ANIMS[n]) continue;
       // não empilha a mesma reação repetida (hover em vários cards, etc.)
-      if (fila.current[fila.current.length - 1] === n) continue;
+      const ultima = fila.current[fila.current.length - 1] ?? charAnimRef.current;
+      if (ultima === n) continue;
       fila.current.push(n);
     }
     if (fila.current.length > 3) fila.current = fila.current.slice(-3);
@@ -194,7 +197,7 @@ export default function ChatBot({ contexto = "home" }) {
   // (aba em segundo plano, quadro perdido), volta sozinha pro estado base.
   useEffect(() => {
     if (ANIMS[charAnim]?.loop) return;
-    const t = setTimeout(() => avancar(), 3000);
+    const t = setTimeout(() => avancar(), duracaoMs(charAnim) + 1500);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [charAnim, playId]);
@@ -233,65 +236,112 @@ export default function ChatBot({ contexto = "home" }) {
   }, []);
 
   // De vez em quando ele sai andando (ou correndo) pela tela e volta pro canto.
+  // A posição vai direto no estilo do elemento: guardar no estado do React
+  // redesenhava o chat inteiro a cada quadro e dava tranco.
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
 
+    const p = passeioRef.current;
     const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    // desliza de `de` até `para` no tempo pedido, quadro a quadro
-    function deslizar(de, para, ms) {
+    function mover(x) {
+      p.x = x;
+      if (palcoRef.current)
+        palcoRef.current.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`;
+    }
+
+    // Chama fn(dt) a cada quadro da tela até ela devolver true.
+    function aCadaQuadro(fn) {
       return new Promise((resolve) => {
-        let inicio = 0;
-        function passo(ts) {
-          if (!inicio) inicio = ts;
-          const t = Math.min(1, (ts - inicio) / ms);
-          setPasseioX(de + (para - de) * t);
-          if (t < 1 && !passeioRef.current.cancelar) requestAnimationFrame(passo);
-          else resolve();
-        }
-        requestAnimationFrame(passo);
+        let antes = 0;
+        requestAnimationFrame(function passo(ts) {
+          const dt = antes ? Math.min(50, ts - antes) : 0;
+          antes = ts;
+          if (fn(dt)) resolve();
+          else requestAnimationFrame(passo);
+        });
+      });
+    }
+
+    // Vai até `para` arrancando e freando aos poucos; as pernas acompanham.
+    function andarAte(para, vel) {
+      const de = p.x;
+      const dist = Math.abs(para - de);
+      const lado = Math.sign(para - de);
+      const RAMPA = 0.4; // segundos até a velocidade cheia (e pra frear)
+      const total = dist / vel + RAMPA;
+      // distância percorrida durante a rampa (integral de `suave`)
+      const naRampa = (t) => {
+        const u = t / RAMPA;
+        return vel * RAMPA * (u ** 3 - u ** 4 / 2);
+      };
+      const reagindo = () => !ANIMS[charAnimRef.current]?.loop;
+
+      let t = 0;
+      let livre = reagindo() ? 0 : 1;
+      return aCadaQuadro((dt) => {
+        if (p.cancelar) return true;
+        // reagiu a algo no caminho (aceno, susto)? para, reage e segue andando
+        livre += ((reagindo() ? 0 : 1) - livre) * Math.min(1, dt / 80);
+        t = Math.min(total, t + (dt / 1000) * livre);
+        const falta = total - t;
+        const andado =
+          t < RAMPA
+            ? naRampa(t)
+            : falta < RAMPA
+              ? dist - naRampa(falta)
+              : vel * (t - RAMPA / 2);
+        mover(de + lado * andado);
+        ritmoRef.current = Math.sqrt(suave(Math.min(t, falta) / RAMPA)) * livre;
+        return t >= total;
+      });
+    }
+
+    // Chamado no meio do passeio: volta deslizando em vez de teleportar.
+    function voltarProCanto() {
+      const de = p.x;
+      let t = 0;
+      return aCadaQuadro((dt) => {
+        t = Math.min(1, t + dt / 450);
+        mover(de * (1 - suave(t)));
+        return t >= 1;
       });
     }
 
     async function passear() {
-      const p = passeioRef.current;
       if (p.ativo) return;
       p.ativo = true;
       p.cancelar = false;
 
       const dist = Math.min(340, Math.max(120, window.innerWidth - 220));
       const correndo = Math.random() < 0.35;
-      const vel = correndo ? 210 : 90; // px por segundo
-      const dur = (dist / vel) * 1000;
+      const vel = correndo ? 210 : 75; // px por segundo, no compasso da passada
 
       try {
         definirBase(correndo ? "runLeft" : "walkLeft");
-        await deslizar(0, -dist, dur);
+        await andarAte(-dist, vel);
         if (p.cancelar) return;
 
         definirBase("idle");
-        await espera(500);
+        await espera(600);
         if (p.cancelar) return;
 
-        if (COM_PULO && correndo) {
-          aplicar("jump");
-          await espera(720);
-          if (p.cancelar) return;
-        }
-
+        // cai do pulo já correndo: andarAte espera a reação acabar
+        if (COM_PULO && correndo) aplicar("jump");
         definirBase(correndo ? "runRight" : "walkRight");
-        await deslizar(-dist, 0, dur);
+        await andarAte(0, vel);
       } finally {
-        setPasseioX(0);
-        p.ativo = false;
+        ritmoRef.current = 0;
         if (!enviandoRef.current) definirBase("idle");
+        if (p.x) await voltarProCanto();
+        p.ativo = false;
       }
     }
 
     const id = setInterval(() => {
       if (
-        passeioRef.current.ativo ||
+        p.ativo ||
         openRef.current ||
         enviandoRef.current ||
         fila.current.length ||
@@ -304,7 +354,7 @@ export default function ChatBot({ contexto = "home" }) {
     }, 22000);
 
     return () => {
-      passeioRef.current.cancelar = true;
+      p.cancelar = true;
       clearInterval(id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -412,7 +462,7 @@ export default function ChatBot({ contexto = "home" }) {
     const tTyping = setTimeout(() => {
       if (enviandoRef.current)
         definirBase(Math.random() < 0.5 ? "typing" : "computer");
-    }, 900);
+    }, 1800);
 
     try {
       const data = await chamarApi({
@@ -457,8 +507,9 @@ export default function ChatBot({ contexto = "home" }) {
 
   return (
     <div
+      ref={palcoRef}
       className="fixed bottom-4 right-4 z-50 flex flex-col items-end gap-2 pointer-events-none"
-      style={{ transform: `translateX(${passeioX}px)`, willChange: "transform" }}
+      style={{ willChange: "transform" }}
     >
       {/* ---------- BALÃO DE HQ (aberto) — cores do site ---------- */}
       {open && (
@@ -608,6 +659,7 @@ export default function ChatBot({ contexto = "home" }) {
           nome={charAnim}
           playId={playId}
           size={CHAR}
+          ritmoRef={ritmoRef}
           onDone={avancar}
           className="drop-shadow-[0_4px_6px_rgba(0,0,0,0.4)]"
         />
